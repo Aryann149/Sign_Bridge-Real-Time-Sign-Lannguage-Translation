@@ -1,0 +1,554 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+
+    <title>SignBridge 3D Avatar</title>
+
+    <style>
+        html,
+        body {
+            width: 100%;
+            height: 100%;
+            margin: 0;
+            overflow: hidden;
+            background: #202020;
+        }
+
+        #avatar {
+            width: 100%;
+            height: 100%;
+        }
+
+        #status {
+            position: absolute;
+            left: 15px;
+            bottom: 15px;
+            z-index: 10;
+
+            padding: 8px 12px;
+
+            color: white;
+            background: rgba(0, 0, 0, 0.55);
+
+            border-radius: 6px;
+
+            font-family: Arial, sans-serif;
+            font-size: 14px;
+        }
+    </style>
+
+
+    <!-- =====================================================
+         LOCAL IMPORTS
+         ===================================================== -->
+
+    <script type="importmap">
+    {
+        "imports": {
+            "three":
+                "./node_modules/three/build/three.module.js",
+
+            "three/addons/":
+                "./node_modules/three/examples/jsm/",
+
+            "talkinghead":
+                "./node_modules/@met4citizen/talkinghead/modules/talkinghead.mjs"
+        }
+    }
+    </script>
+
+</head>
+
+
+<body>
+
+    <div id="avatar"></div>
+
+    <div id="status">
+        Loading 3D avatar...
+    </div>
+
+
+    <script type="module">
+
+        import { TalkingHead }
+            from "talkinghead";
+
+        import { HeadAudio }
+            from "./headaudio-repo/modules/headaudio.mjs";
+
+
+        // =====================================================
+        // GLOBALS
+        // =====================================================
+
+        let head = null;
+
+        let headaudio = null;
+
+        let lastSpeechId = null;
+
+        let currentlyPlaying = false;
+
+
+        const avatarElement =
+            document.getElementById("avatar");
+
+        const statusElement =
+            document.getElementById("status");
+
+
+        // =====================================================
+        // INITIALIZE AVATAR
+        // =====================================================
+
+        async function initializeAvatar() {
+
+            try {
+
+                statusElement.textContent =
+                    "Loading 3D avatar...";
+
+
+                // -------------------------------------------------
+                // TalkingHead
+                // -------------------------------------------------
+
+                head = new TalkingHead(
+                    avatarElement,
+                    {
+                        cameraView: "upper"
+                    }
+                );
+
+
+                // -------------------------------------------------
+                // Load local GLB
+                // -------------------------------------------------
+
+                await head.showAvatar({
+
+                    url:
+                        "./models/avatar.glb",
+
+                    body:
+                        "F",
+
+                    avatarMood:
+                        "neutral"
+                });
+
+
+                statusElement.textContent =
+                    "Loading offline lip-sync...";
+
+
+                // -------------------------------------------------
+                // HeadAudio worklet
+                // -------------------------------------------------
+
+                await head.audioCtx.audioWorklet.addModule(
+                    "./headaudio-repo/modules/headworklet.mjs"
+                );
+
+
+                // -------------------------------------------------
+                // HeadAudio
+                // -------------------------------------------------
+
+                headaudio = new HeadAudio(
+                    head.audioCtx,
+                    {}
+                );
+
+
+                // -------------------------------------------------
+                // Local speech model
+                // -------------------------------------------------
+
+                await headaudio.loadModel(
+                    "./headaudio-repo/dist/model-en-mixed.bin"
+                );
+
+
+                // -------------------------------------------------
+                // Connect TalkingHead speech audio
+                // to HeadAudio
+                // -------------------------------------------------
+
+                head.audioSpeechGainNode.connect(
+                    headaudio
+                );
+
+
+                // -------------------------------------------------
+                // HeadAudio → TalkingHead morph targets
+                // -------------------------------------------------
+
+                headaudio.onvalue =
+                    (key, value) => {
+
+                        if (
+                            head.mtAvatar &&
+                            head.mtAvatar[key]
+                        ) {
+
+                            Object.assign(
+                                head.mtAvatar[key],
+                                {
+                                    newvalue: value,
+                                    needsUpdate: true
+                                }
+                            );
+                        }
+                    };
+
+
+                // -------------------------------------------------
+                // Update loop
+                // -------------------------------------------------
+
+                head.opt.update =
+                    headaudio.update.bind(
+                        headaudio
+                    );
+
+
+                // -------------------------------------------------
+                // Speech started
+                // -------------------------------------------------
+
+                headaudio.onstarted =
+                    () => {
+
+                        currentlyPlaying = true;
+
+                        statusElement.textContent =
+                            "Speaking...";
+                    };
+
+
+                // -------------------------------------------------
+                // Speech ended
+                // -------------------------------------------------
+
+                headaudio.onended =
+                    () => {
+
+                        currentlyPlaying = false;
+
+                        statusElement.textContent =
+                            "Ready";
+                    };
+
+
+                // -------------------------------------------------
+                // Viseme debugging
+                // -------------------------------------------------
+
+                headaudio.onviseme =
+                    (data) => {
+
+                        console.log(
+                            "Viseme:",
+                            data
+                        );
+                    };
+
+
+                // -------------------------------------------------
+                // Try to resume AudioContext automatically.
+                //
+                // The Python launcher also starts Chrome with:
+                //
+                // --autoplay-policy=no-user-gesture-required
+                //
+                // so there should be no Enable button.
+                // -------------------------------------------------
+
+                try {
+
+                    await head.audioCtx.resume();
+
+                } catch (audioError) {
+
+                    console.warn(
+                        "AudioContext resume warning:",
+                        audioError
+                    );
+                }
+
+
+                statusElement.textContent =
+                    "Ready";
+
+
+                console.log(
+                    "SignBridge 3D avatar ready."
+                );
+
+
+                // -------------------------------------------------
+                // Start checking for speech requests
+                // -------------------------------------------------
+
+                pollSpeech();
+
+
+            } catch (error) {
+
+                console.error(
+                    "Avatar initialization failed:",
+                    error
+                );
+
+
+                statusElement.textContent =
+                    "Avatar error: " +
+                    error.message;
+            }
+        }
+
+
+        // =====================================================
+        // PLAY SPEECH
+        // =====================================================
+
+        async function playSpeech(
+            request
+        ) {
+
+            if (
+                !head ||
+                !headaudio
+            ) {
+
+                return;
+            }
+
+
+            if (currentlyPlaying) {
+
+                console.log(
+                    "Avatar is already speaking."
+                );
+
+                return;
+            }
+
+
+            currentlyPlaying = true;
+
+
+            statusElement.textContent =
+                "Loading speech...";
+
+
+            try {
+
+                // -------------------------------------------------
+                // Load WAV
+                // -------------------------------------------------
+
+                const response =
+                    await fetch(
+
+                        "./" +
+                        encodeURIComponent(
+                            request.audio
+                        ) +
+                        "?t=" +
+                        Date.now(),
+
+                        {
+                            cache:
+                                "no-store"
+                        }
+                    );
+
+
+                if (!response.ok) {
+
+                    throw new Error(
+                        "Could not load audio file: " +
+                        request.audio
+                    );
+                }
+
+
+                const arrayBuffer =
+                    await response.arrayBuffer();
+
+
+                // -------------------------------------------------
+                // Decode WAV
+                // -------------------------------------------------
+
+                const audioBuffer =
+                    await head.audioCtx.decodeAudioData(
+                        arrayBuffer
+                    );
+
+
+                // -------------------------------------------------
+                // Resume audio context
+                // -------------------------------------------------
+
+                await head.audioCtx.resume();
+
+
+                // -------------------------------------------------
+                // Reset HeadAudio
+                // -------------------------------------------------
+
+                headaudio.resetAll();
+
+
+                // -------------------------------------------------
+                // Create audio source
+                // -------------------------------------------------
+
+                const source =
+                    head.audioCtx.createBufferSource();
+
+
+                source.buffer =
+                    audioBuffer;
+
+
+                // -------------------------------------------------
+                // Send audio into TalkingHead
+                // -------------------------------------------------
+
+                source.connect(
+                    head.audioSpeechGainNode
+                );
+
+
+                // -------------------------------------------------
+                // When audio finishes
+                // -------------------------------------------------
+
+                source.onended =
+                    () => {
+
+                        currentlyPlaying = false;
+
+                        statusElement.textContent =
+                            "Ready";
+                    };
+
+
+                statusElement.textContent =
+                    request.text;
+
+
+                console.log(
+                    "Avatar speaking:",
+                    request.text
+                );
+
+
+                // -------------------------------------------------
+                // START
+                // -------------------------------------------------
+
+                source.start(0);
+
+
+            } catch (error) {
+
+                currentlyPlaying = false;
+
+
+                console.error(
+                    "Speech playback failed:",
+                    error
+                );
+
+
+                statusElement.textContent =
+                    "Speech error: " +
+                    error.message;
+            }
+        }
+
+
+        // =====================================================
+        // POLL speech.json
+        // =====================================================
+
+        async function pollSpeech() {
+
+            try {
+
+                const response =
+                    await fetch(
+                        "./speech.json?t=" +
+                        Date.now(),
+                        {
+                            cache:
+                                "no-store"
+                        }
+                    );
+
+
+                if (response.ok) {
+
+                    const request =
+                        await response.json();
+
+
+                    // -------------------------------------------------
+                    // Only play NEW requests
+                    // -------------------------------------------------
+
+                    if (
+                        request.id &&
+                        request.id !==
+                            lastSpeechId
+                    ) {
+
+                        lastSpeechId =
+                            request.id;
+
+
+                        await playSpeech(
+                            request
+                        );
+                    }
+                }
+
+
+            } catch (error) {
+
+                // This is expected briefly while
+                // speech.json does not exist yet.
+                console.log(
+                    "Waiting for speech..."
+                );
+            }
+
+
+            // -------------------------------------------------
+            // Check again after 250ms
+            // -------------------------------------------------
+
+            setTimeout(
+                pollSpeech,
+                250
+            );
+        }
+
+
+        // =====================================================
+        // START
+        // =====================================================
+
+        initializeAvatar();
+
+    </script>
+
+</body>
+</html>
